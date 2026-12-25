@@ -1,8 +1,14 @@
 .root <- normalizePath(file.path(testthat::test_path(), "..", ".."))
-for (f in c("scripts/config.R", "scripts/helpers.R", "scripts/update.R")) {
+for (f in c("scripts/config.R", "scripts/dictionary.R", "scripts/helpers.R", "scripts/update.R")) {
   p <- file.path(.root, f)
   if (file.exists(p)) sys.source(p, envir = globalenv())
 }
+
+# The descriptions run_update() writes unless a test names others, so that a
+# fault in the real dictionary.csv cannot reach these tests.
+assign("DICTIONARY_CSV", tempfile(fileext = ".csv"), envir = globalenv())
+writeLines(c('"table_name","column_name","description","unit","null_means","source"',
+             sprintf('"%s","","One row per package.","","",""', SUMMARY_TABLE)), DICTIONARY_CSV)
 
 # Build an in-memory DAILY_TABLE connection preloaded with the given rows
 # (package, date, count), for tests of extract_recent()/extract_year().
