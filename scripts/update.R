@@ -156,10 +156,9 @@ run_update <- function(io, out_dir, force_full = FALSE, reclassify_only = FALSE,
            "determine the incremental revision window")
 
     if (isTRUE(reclassify_only)) {
-      # No fetch at all: RECENT_WINDOW (400 days) already exceeds the widest
-      # summary window (365 days), so the already-downloaded recent shard
-      # alone fully covers a rebuilt summary. `fresh` stays empty (nothing to
-      # merge) and no year shard is ever touched.
+      # No fetch at all: the recent shard holds the 400 days (RECENT_WINDOW) up
+      # to the newest, more than the widest summary window (365 days). `fresh`
+      # stays empty (nothing to merge) and no year shard is changed.
       fresh <- data.frame(package = character(0), date = character(0),
                            count = integer(0), stringsAsFactors = FALSE)
     } else {
@@ -198,7 +197,7 @@ run_update <- function(io, out_dir, force_full = FALSE, reclassify_only = FALSE,
     # history gets pulled into the working DB and re-exported below.
     # reclassify-only always leaves this empty (fresh has 0 rows and the
     # force_full widening below is skipped for it), so no year shard is ever
-    # downloaded or re-exported in that mode, even if force_full is also set.
+    # re-exported in that mode, even if force_full is also set.
     touched_years <- if (nrow(fresh) > 0) sort(unique(substr(fresh$date, 1, 4))) else character(0)
     if (force_full && !isTRUE(reclassify_only)) {
       prior_years <- Filter(Negate(is.na), vapply(names(prev_shards), shard_year, character(1)))
@@ -231,7 +230,10 @@ run_update <- function(io, out_dir, force_full = FALSE, reclassify_only = FALSE,
     if (isTRUE(as.Date(recent_from) > newest - 364L)) {
       lacking <- setdiff(format(seq(newest - 364L, as.Date(recent_from), by = "day"), "%Y"), touched_years)
       for (shard in intersect(sprintf("%s-%s.db", SHARD_PREFIX, unique(lacking)), names(prev_shards))) {
-        io$release_download(shard, out_dir)
+        st <- io$release_download(shard, out_dir)
+        if (!file.exists(file.path(out_dir, shard)))
+          stop("year shard ", shard, " is expected on the release (status ", st,
+               ") but could not be downloaded; aborting rather than publish totals that lack days")
         load_daily_shard(work_con, file.path(out_dir, shard))
         unlink(file.path(out_dir, shard))
       }
@@ -426,14 +428,30 @@ run_update <- function(io, out_dir, force_full = FALSE, reclassify_only = FALSE,
   list(changed_shards = changed_shards, manifest = out)
 }
 
+# Whether the `current` release exists. gh exits 1 both when it is missing and
+# when it cannot answer (network, token, API error), and only the first prints
+# "release not found". A run that took the second for it would start over and
+# publish over the history, so any other failure is asked again and then stops
+# the run. `view` makes the call and returns list(status, output).
+gh_release_exists <- function(view, tries = 3L, wait = 3) {
+  for (i in seq_len(tries)) {
+    r <- view()
+    if (identical(r$status, 0L)) return(TRUE)
+    if (any(grepl("release not found", r$output, fixed = TRUE))) return(FALSE)
+    if (i < tries) Sys.sleep(wait * i)
+  }
+  stop("could not tell whether the current release exists: gh exited ", r$status, ": ",
+       paste(utils::tail(r$output, 2L), collapse = " "), call. = FALSE)
+}
+
 default_io <- function() {
   list(
-    release_exists = function() {
-      st <- suppressWarnings(system2("gh",
+    release_exists = function() gh_release_exists(function() {
+      out <- suppressWarnings(system2("gh",
         c("release", "view", "current", "--repo", PUBLISH_REPO),
-        stdout = FALSE, stderr = FALSE))
-      identical(as.integer(st), 0L)
-    },
+        stdout = TRUE, stderr = TRUE))
+      list(status = as.integer(attr(out, "status") %||% 0L), output = as.character(out))
+    }),
     release_download = function(pattern, dir) {
       for (i in seq_len(3L)) {
         st <- suppressWarnings(system2("gh",

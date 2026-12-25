@@ -662,4 +662,8 @@ test_that("the total of a year covers 365 days, however old the newest day is", 
   expect_equal(total(mended), 365L)
   expect_true(shard_recent %in% res$changed_shards)
   expect_false(shard_2025 %in% res$changed_shards)
+  without <- release_shards(first)
+  without[[shard_2025]] <- "not there"
+  expect_error(run(withr::local_tempdir(), "2026-12-24 05:00:00", without),
+               "totals that lack days")
 })
