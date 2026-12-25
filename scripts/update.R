@@ -150,6 +150,7 @@ run_update <- function(io, out_dir, force_full = FALSE, reclassify_only = FALSE,
     load_daily_shard(work_con, recent_path)
     prior_summary <- read_summary_table(recent_path)
     last_known <- DBI::dbGetQuery(work_con, sprintf("SELECT MAX(date) AS d FROM %s", DAILY_TABLE))$d
+    recent_from <- DBI::dbGetQuery(work_con, sprintf("SELECT MIN(date) AS d FROM %s", DAILY_TABLE))$d
     if (is.na(last_known))
       stop("run_update: the downloaded recent shard has no daily rows; cannot ",
            "determine the incremental revision window")
@@ -214,14 +215,27 @@ run_update <- function(io, out_dir, force_full = FALSE, reclassify_only = FALSE,
       load_daily_shard(work_con, sp)
     }
 
+    # The recent shard ends with the newest day of the data, which can be weeks
+    # before the run: counted from today it would lose days the 365 need.
+    newest <- as.Date(max(last_known, fresh$date))
+    cutoff <- format(newest - RECENT_WINDOW, "%Y-%m-%d")
     # Snapshot pre-merge content (what was actually downloaded) for change-gating.
     pre_year <- list()
     for (yr in touched_years)
       pre_year[[sprintf("%s-%s.db", SHARD_PREFIX, yr)]] <- extract_year(work_con, yr, DAILY_TABLE)
 
-    now_date <- as.Date(format(now, "%Y-%m-%d", tz = "UTC"))
-    cutoff   <- format(now_date - RECENT_WINDOW, "%Y-%m-%d")
     pre_recent <- extract_recent(work_con, cutoff, DAILY_TABLE)
+
+    # A release made before this was so lacks some of them: read them from the
+    # shards of their years, which stay as they are.
+    if (isTRUE(as.Date(recent_from) > newest - 364L)) {
+      lacking <- setdiff(format(seq(newest - 364L, as.Date(recent_from), by = "day"), "%Y"), touched_years)
+      for (shard in intersect(sprintf("%s-%s.db", SHARD_PREFIX, unique(lacking)), names(prev_shards))) {
+        io$release_download(shard, out_dir)
+        load_daily_shard(work_con, file.path(out_dir, shard))
+        unlink(file.path(out_dir, shard))
+      }
+    }
 
     all_packages <- sort(unique(c(
       DBI::dbGetQuery(work_con, sprintf("SELECT DISTINCT package FROM %s", DAILY_TABLE))$package,
@@ -383,8 +397,7 @@ run_update <- function(io, out_dir, force_full = FALSE, reclassify_only = FALSE,
     shard_updates[[shard]] <- coverage(dy)
   }
 
-  now_date <- as.Date(format(now, "%Y-%m-%d", tz = "UTC"))
-  cutoff   <- format(now_date - RECENT_WINDOW, "%Y-%m-%d")
+  cutoff   <- format(as.Date(max(daily$date)) - RECENT_WINDOW, "%Y-%m-%d")
   r_rows   <- extract_recent(work_con, cutoff, DAILY_TABLE)
   export_shard(recent_path, r_rows)
   embed_aux(recent_path, summary_df, ident)
