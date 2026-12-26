@@ -93,6 +93,11 @@ test_that("without new counts, the summary goes up again only when a description
   summary <- file.path(out, .shard("summary"))
   expect_equal(.dictionary_of(summary)$description, "Another text.")
   expect_equal(read_summary_table(summary), read_summary_table(file.path(store, .shard("summary"))))
-  expect_equal(.manifest(out)$db_sha256, file_sha256(summary))
-  expect_equal(.manifest(out)$shards, before$shards)
+  after <- .manifest(out)
+  expect_equal(after$changed_shards, list(.shard("summary")))
+  expect_equal(after$db_sha256, file_sha256(summary))
+  expect_equal(after$db_bytes, file.size(summary))
+  expect_equal(after$shards, before$shards)
+  # It says when the counts changed, and they did not.
+  expect_equal(after$last_changed, before$last_changed)
 })

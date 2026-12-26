@@ -347,7 +347,8 @@ run_update <- function(io, out_dir, force_full = FALSE, reclassify_only = FALSE,
 
     # What each table and column means, in every file that goes up. When the
     # summary itself stays as it was, the release's copy goes up again if a
-    # description changed.
+    # description changed. That is no change of the data for last_changed.
+    data_changed <- length(changed_shards) > 0
     describe_files(file.path(out_dir, changed_shards), dictionary)
     if (!summary_changed && !is.null(published) && describe_files(published_path, dictionary)) {
       file.copy(published_path, summary_path, overwrite = TRUE)
@@ -358,7 +359,7 @@ run_update <- function(io, out_dir, force_full = FALSE, reclassify_only = FALSE,
       tag            = sprintf("v%s", format(now, "%Y%m%d-%H%M%S", tz = "UTC")),
       generated_at   = iso(now),
       last_checked   = iso(now),
-      last_changed   = if (length(changed_shards) > 0) iso(now) else (prev$last_changed %||% iso(now)),
+      last_changed   = if (data_changed) iso(now) else (prev$last_changed %||% iso(now)),
       source_kind    = if (isTRUE(reclassify_only)) "reclassify" else "hourly",
       changed_shards = as.list(changed_shards),
       shards         = merge_shard_coverage(prev_shards, shard_updates),
