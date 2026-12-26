@@ -329,6 +329,23 @@ summary_integrity_core <- function(db_path, complete = TRUE) {
   )
 }
 
+# Write data_dictionary, the descriptions kept in `csv`, into each database file
+# of `paths`. Returns whether that changed a file. A fault is a warning: it must
+# not cost the day.
+describe_files <- function(paths, csv) {
+  changed <- FALSE
+  tryCatch({
+    rows <- read_dictionary(csv)
+    for (path in paths) {
+      con <- DBI::dbConnect(RSQLite::SQLite(), path)
+      changed <- tryCatch(write_dictionary(con, rows), finally = DBI::dbDisconnect(con)) || changed
+    }
+  }, error = function(e) {
+    cat("::warning::data_dictionary not written: ", conditionMessage(e), "\n", sep = "")
+  })
+  invisible(changed)
+}
+
 # Write the manifest as pretty JSON. `changed_shards` must be passed as a list
 # (e.g. as.list(character(0)) or as.list(chr_vec)) so it serializes as a JSON
 # array even when empty, never as `{}` or `null`. `core` (optional) is a named

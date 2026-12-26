@@ -31,6 +31,10 @@ if (!exists("build_summary", mode = "function")) {
   source(file.path(.script_dir, "config.R"))
   source(file.path(.script_dir, "helpers.R"))
 }
+if (!exists("read_dictionary", mode = "function")) source(file.path(.script_dir, "dictionary.R"))
+
+# What each published table and column means.
+DICTIONARY_CSV <- file.path(.script_dir, "..", "dictionary.csv")
 
 iso <- function(t) format(t, "%Y-%m-%dT%H:%M:%SZ", tz = "UTC")
 
@@ -110,7 +114,8 @@ resolve_gated_identity <- function(io, packages, live_floor, bioc_floor) {
 }
 
 run_update <- function(io, out_dir, force_full = FALSE, reclassify_only = FALSE,
-                        live_floor = CRAN_NAMES_FLOOR, bioc_floor = BIOC_NAMES_FLOOR) {
+                        live_floor = CRAN_NAMES_FLOOR, bioc_floor = BIOC_NAMES_FLOOR,
+                        dictionary = DICTIONARY_CSV) {
   dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
   manifest_path <- file.path(out_dir, "manifest.json")
   recent_path   <- file.path(out_dir, sprintf("%s-recent.db", SHARD_PREFIX))
@@ -340,11 +345,21 @@ run_update <- function(io, out_dir, force_full = FALSE, reclassify_only = FALSE,
       changed_shards <- union(changed_shards, c(basename(recent_path), basename(summary_path)))
     }
 
+    # What each table and column means, in every file that goes up. When the
+    # summary itself stays as it was, the release's copy goes up again if a
+    # description changed. That is no change of the data for last_changed.
+    data_changed <- length(changed_shards) > 0
+    describe_files(file.path(out_dir, changed_shards), dictionary)
+    if (!summary_changed && !is.null(published) && describe_files(published_path, dictionary)) {
+      file.copy(published_path, summary_path, overwrite = TRUE)
+      changed_shards <- c(changed_shards, basename(summary_path))
+    }
+
     out <- list(
       tag            = sprintf("v%s", format(now, "%Y%m%d-%H%M%S", tz = "UTC")),
       generated_at   = iso(now),
       last_checked   = iso(now),
-      last_changed   = if (length(changed_shards) > 0) iso(now) else (prev$last_changed %||% iso(now)),
+      last_changed   = if (data_changed) iso(now) else (prev$last_changed %||% iso(now)),
       source_kind    = if (isTRUE(reclassify_only)) "reclassify" else "hourly",
       changed_shards = as.list(changed_shards),
       shards         = merge_shard_coverage(prev_shards, shard_updates),
@@ -406,6 +421,7 @@ run_update <- function(io, out_dir, force_full = FALSE, reclassify_only = FALSE,
   export_summary_shard(summary_path, summary_df)
   changed_shards <- c(changed_shards, basename(recent_path), basename(summary_path))
   shard_updates[[basename(recent_path)]] <- coverage(r_rows)
+  describe_files(file.path(out_dir, changed_shards), dictionary)
 
   out <- list(
     tag            = sprintf("v%s", format(now, "%Y%m%d-%H%M%S", tz = "UTC")),
