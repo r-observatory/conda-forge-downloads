@@ -150,15 +150,15 @@ run_update <- function(io, out_dir, force_full = FALSE, reclassify_only = FALSE,
     load_daily_shard(work_con, recent_path)
     prior_summary <- read_summary_table(recent_path)
     last_known <- DBI::dbGetQuery(work_con, sprintf("SELECT MAX(date) AS d FROM %s", DAILY_TABLE))$d
+    recent_from <- DBI::dbGetQuery(work_con, sprintf("SELECT MIN(date) AS d FROM %s", DAILY_TABLE))$d
     if (is.na(last_known))
       stop("run_update: the downloaded recent shard has no daily rows; cannot ",
            "determine the incremental revision window")
 
     if (isTRUE(reclassify_only)) {
-      # No fetch at all: RECENT_WINDOW (400 days) already exceeds the widest
-      # summary window (365 days), so the already-downloaded recent shard
-      # alone fully covers a rebuilt summary. `fresh` stays empty (nothing to
-      # merge) and no year shard is ever touched.
+      # No fetch at all: the recent shard holds the 400 days (RECENT_WINDOW) up
+      # to the newest, more than the widest summary window (365 days). `fresh`
+      # stays empty (nothing to merge) and no year shard is changed.
       fresh <- data.frame(package = character(0), date = character(0),
                            count = integer(0), stringsAsFactors = FALSE)
     } else {
@@ -197,7 +197,7 @@ run_update <- function(io, out_dir, force_full = FALSE, reclassify_only = FALSE,
     # history gets pulled into the working DB and re-exported below.
     # reclassify-only always leaves this empty (fresh has 0 rows and the
     # force_full widening below is skipped for it), so no year shard is ever
-    # downloaded or re-exported in that mode, even if force_full is also set.
+    # re-exported in that mode, even if force_full is also set.
     touched_years <- if (nrow(fresh) > 0) sort(unique(substr(fresh$date, 1, 4))) else character(0)
     if (force_full && !isTRUE(reclassify_only)) {
       prior_years <- Filter(Negate(is.na), vapply(names(prev_shards), shard_year, character(1)))
@@ -214,14 +214,30 @@ run_update <- function(io, out_dir, force_full = FALSE, reclassify_only = FALSE,
       load_daily_shard(work_con, sp)
     }
 
+    # The recent shard ends with the newest day of the data, which can be weeks
+    # before the run: counted from today it would lose days the 365 need.
+    newest <- as.Date(max(last_known, fresh$date))
+    cutoff <- format(newest - RECENT_WINDOW, "%Y-%m-%d")
     # Snapshot pre-merge content (what was actually downloaded) for change-gating.
     pre_year <- list()
     for (yr in touched_years)
       pre_year[[sprintf("%s-%s.db", SHARD_PREFIX, yr)]] <- extract_year(work_con, yr, DAILY_TABLE)
 
-    now_date <- as.Date(format(now, "%Y-%m-%d", tz = "UTC"))
-    cutoff   <- format(now_date - RECENT_WINDOW, "%Y-%m-%d")
     pre_recent <- extract_recent(work_con, cutoff, DAILY_TABLE)
+
+    # A release made before this was so lacks some of them: read them from the
+    # shards of their years, which stay as they are.
+    if (isTRUE(as.Date(recent_from) > newest - 364L)) {
+      lacking <- setdiff(format(seq(newest - 364L, as.Date(recent_from), by = "day"), "%Y"), touched_years)
+      for (shard in intersect(sprintf("%s-%s.db", SHARD_PREFIX, unique(lacking)), names(prev_shards))) {
+        st <- io$release_download(shard, out_dir)
+        if (!file.exists(file.path(out_dir, shard)))
+          stop("year shard ", shard, " is expected on the release (status ", st,
+               ") but could not be downloaded; aborting rather than publish totals that lack days")
+        load_daily_shard(work_con, file.path(out_dir, shard))
+        unlink(file.path(out_dir, shard))
+      }
+    }
 
     all_packages <- sort(unique(c(
       DBI::dbGetQuery(work_con, sprintf("SELECT DISTINCT package FROM %s", DAILY_TABLE))$package,
@@ -383,8 +399,7 @@ run_update <- function(io, out_dir, force_full = FALSE, reclassify_only = FALSE,
     shard_updates[[shard]] <- coverage(dy)
   }
 
-  now_date <- as.Date(format(now, "%Y-%m-%d", tz = "UTC"))
-  cutoff   <- format(now_date - RECENT_WINDOW, "%Y-%m-%d")
+  cutoff   <- format(as.Date(max(daily$date)) - RECENT_WINDOW, "%Y-%m-%d")
   r_rows   <- extract_recent(work_con, cutoff, DAILY_TABLE)
   export_shard(recent_path, r_rows)
   embed_aux(recent_path, summary_df, ident)
@@ -413,14 +428,34 @@ run_update <- function(io, out_dir, force_full = FALSE, reclassify_only = FALSE,
   list(changed_shards = changed_shards, manifest = out)
 }
 
+# Whether the `current` release exists. A run that took a failed request for "no
+# release" would start over and publish over the history. gh is no help there: it
+# prints "release not found" also when only its first request failed. So the HTTP
+# status decides: 200 is yes, and 404 is no unless gh knows the release as a
+# draft. Anything else is asked again and then stops the run. `gh` takes the
+# arguments and returns list(status, output).
+gh_release_exists <- function(gh, repo = PUBLISH_REPO, tries = 3L, wait = 3) {
+  for (i in seq_len(tries)) {
+    r <- gh(c("api", "-i", sprintf("repos/%s/releases/tags/current", repo)))
+    code <- regmatches(r$output, regexpr("(?<=^HTTP/\\d\\.\\d |^HTTP/\\d )\\d{3}", r$output, perl = TRUE))
+    if (identical(code, "200")) return(TRUE)
+    if (identical(code, "404")) {
+      v <- gh(c("release", "view", "current", "--repo", repo))
+      if (identical(v$status, 0L)) return(TRUE)
+      if (any(grepl("release not found", v$output, fixed = TRUE))) return(FALSE)
+    }
+    if (i < tries) Sys.sleep(wait * i)
+  }
+  stop("could not tell whether the current release exists: gh exited ", r$status, ": ",
+       paste(utils::tail(r$output, 2L), collapse = " "), call. = FALSE)
+}
+
 default_io <- function() {
   list(
-    release_exists = function() {
-      st <- suppressWarnings(system2("gh",
-        c("release", "view", "current", "--repo", PUBLISH_REPO),
-        stdout = FALSE, stderr = FALSE))
-      identical(as.integer(st), 0L)
-    },
+    release_exists = function() gh_release_exists(function(args) {
+      out <- suppressWarnings(system2("gh", args, stdout = TRUE, stderr = TRUE))
+      list(status = as.integer(attr(out, "status") %||% 0L), output = as.character(out))
+    }),
     release_download = function(pattern, dir) {
       for (i in seq_len(3L)) {
         st <- suppressWarnings(system2("gh",

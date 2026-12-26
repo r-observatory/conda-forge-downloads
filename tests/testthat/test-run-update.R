@@ -621,3 +621,49 @@ test_that("assert_summary_keeps stops when a package on the release would be dro
   expect_error(assert_summary_keeps(prior, data.frame(package = "r-mass")),
                "r-ggplot2.*protect accumulated history")
 })
+
+test_that("the total of a year covers 365 days, however old the newest day is", {
+  shard_2025 <- paste0(SHARD_PREFIX, "-2025.db")
+  shard_recent <- paste0(SHARD_PREFIX, "-recent.db")
+  shard_summary <- paste0(SHARD_PREFIX, "-summary.db")
+  total <- function(dir) {
+    con <- DBI::dbConnect(RSQLite::SQLite(), file.path(dir, shard_summary))
+    on.exit(DBI::dbDisconnect(con))
+    DBI::dbGetQuery(con, sprintf("SELECT total_365d FROM %s", SUMMARY_TABLE))$total_365d
+  }
+  # 365 days, the last of them 54 days before the later runs.
+  daily <- data.frame(date = as.character(seq(as.Date("2025-11-01"), as.Date("2026-10-31"), by = "day")),
+                      package = "r-mass", count = 1L, stringsAsFactors = FALSE)
+  run <- function(out, now, shards = NULL) {
+    io <- fake_io(release_present = !is.null(shards), daily = daily, shards = shards,
+                  cran = "MASS", now = now)
+    run_update(io, out, live_floor = 1L, bioc_floor = 0L)
+  }
+  first <- withr::local_tempdir()
+  run(first, "2026-11-02 05:00:00")
+  expect_equal(total(first), 365L)
+
+  # Nothing new: the days stay, and nothing goes up.
+  later <- withr::local_tempdir()
+  res <- run(later, "2026-12-24 05:00:00", release_shards(first))
+  expect_equal(total(later), 365L)
+  expect_length(res$changed_shards, 0L)
+  con <- DBI::dbConnect(RSQLite::SQLite(), file.path(later, shard_recent))
+  kept <- DBI::dbGetQuery(con, sprintf("SELECT MIN(date) AS d FROM %s", DAILY_TABLE))$d
+  DBI::dbDisconnect(con)
+  expect_equal(kept, "2025-11-01")
+
+  # A release whose recent shard lost days already gets them back from the year's own shard.
+  con <- DBI::dbConnect(RSQLite::SQLite(), file.path(first, shard_recent))
+  DBI::dbExecute(con, sprintf("DELETE FROM %s WHERE date < '2025-11-19'", DAILY_TABLE))
+  DBI::dbDisconnect(con)
+  mended <- withr::local_tempdir()
+  res <- run(mended, "2026-12-24 05:00:00", release_shards(first))
+  expect_equal(total(mended), 365L)
+  expect_true(shard_recent %in% res$changed_shards)
+  expect_false(shard_2025 %in% res$changed_shards)
+  without <- release_shards(first)
+  without[[shard_2025]] <- "not there"
+  expect_error(run(withr::local_tempdir(), "2026-12-24 05:00:00", without),
+               "totals that lack days")
+})
